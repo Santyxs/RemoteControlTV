@@ -74,7 +74,16 @@ class IrRemoteController(context: Context) {
             false
         }
 
-    var brand: TvBrand = TvBrand.SAMSUNG
+    private val prefs = context.applicationContext
+        .getSharedPreferences("tvremote_prefs", Context.MODE_PRIVATE)
+
+    /** Marca elegida. Se guarda para que no vuelva a Samsung al reabrir la app. */
+    var brand: TvBrand = TvBrand.values()
+        .firstOrNull { it.name == prefs.getString("tv_brand", null) } ?: TvBrand.SAMSUNG
+        set(value) {
+            field = value
+            prefs.edit().putString("tv_brand", value.name).apply()
+        }
 
     /** Frecuencia portadora típica NEC en Hz */
     private val carrierFrequency = 38000
@@ -126,8 +135,8 @@ class IrRemoteController(context: Context) {
             RemoteAction.CH_DOWN to (0x04 to 0x01),
             RemoteAction.UP to (0x04 to 0x40),
             RemoteAction.DOWN to (0x04 to 0x41),
-            RemoteAction.LEFT to (0x04 to 0x42),
-            RemoteAction.RIGHT to (0x04 to 0x43),
+            RemoteAction.LEFT to (0x04 to 0x07),
+            RemoteAction.RIGHT to (0x04 to 0x06),
             RemoteAction.OK to (0x04 to 0x44),
             RemoteAction.MENU to (0x04 to 0x43),
             RemoteAction.EXIT to (0x04 to 0x5A),
@@ -138,16 +147,16 @@ class IrRemoteController(context: Context) {
             RemoteAction.INFO to (0x04 to 0xAA),
             RemoteAction.CH_LIST to (0x04 to 0xF0),
             RemoteAction.SOURCE to (0x04 to 0x0B),
-            RemoteAction.NUM_1 to (0x04 to 0x10),
-            RemoteAction.NUM_2 to (0x04 to 0x11),
-            RemoteAction.NUM_3 to (0x04 to 0x12),
-            RemoteAction.NUM_4 to (0x04 to 0x13),
-            RemoteAction.NUM_5 to (0x04 to 0x14),
-            RemoteAction.NUM_6 to (0x04 to 0x15),
-            RemoteAction.NUM_7 to (0x04 to 0x16),
-            RemoteAction.NUM_8 to (0x04 to 0x17),
-            RemoteAction.NUM_9 to (0x04 to 0x18),
-            RemoteAction.NUM_0 to (0x04 to 0x19)
+            RemoteAction.NUM_1 to (0x04 to 0x11),
+            RemoteAction.NUM_2 to (0x04 to 0x12),
+            RemoteAction.NUM_3 to (0x04 to 0x13),
+            RemoteAction.NUM_4 to (0x04 to 0x14),
+            RemoteAction.NUM_5 to (0x04 to 0x15),
+            RemoteAction.NUM_6 to (0x04 to 0x16),
+            RemoteAction.NUM_7 to (0x04 to 0x17),
+            RemoteAction.NUM_8 to (0x04 to 0x18),
+            RemoteAction.NUM_9 to (0x04 to 0x19),
+            RemoteAction.NUM_0 to (0x04 to 0x10)
         ),
         TvBrand.SONY to mapOf(
             RemoteAction.POWER to (0x01 to 0x15),
@@ -165,11 +174,9 @@ class IrRemoteController(context: Context) {
             RemoteAction.EXIT to (0x01 to 0x51),
             RemoteAction.BACK to (0x01 to 0x50),
             RemoteAction.HOME to (0x01 to 0x60),
-            RemoteAction.GUIDE to (0x01 to 0x89),
-            RemoteAction.HDMI to (0x01 to 0xA5),
-            RemoteAction.INFO to (0x01 to 0x25),
-            RemoteAction.CH_LIST to (0x01 to 0x81),
-            RemoteAction.SOURCE to (0x01 to 0xA5),
+            RemoteAction.HDMI to (0x01 to 0x25),
+            RemoteAction.INFO to (0x01 to 0x3A),
+            RemoteAction.SOURCE to (0x01 to 0x25),
             RemoteAction.NUM_1 to (0x01 to 0x00),
             RemoteAction.NUM_2 to (0x01 to 0x01),
             RemoteAction.NUM_3 to (0x01 to 0x02),
@@ -389,16 +396,18 @@ class IrRemoteController(context: Context) {
         }
         if (!hasEmitter) return SendResult.NoHardware
 
-        val pair = codeTable[brand]?.get(action) ?: codeTable[TvBrand.GENERIC_NEC]?.get(action)
+        // Sony no usa NEC, así que un código genérico NEC no le serviría.
+        val pair = codeTable[brand]?.get(action)
+            ?: codeTable[TvBrand.GENERIC_NEC]?.get(action)?.takeIf { brand != TvBrand.SONY }
             ?: return SendResult.NoCode
 
         return try {
-            val pattern = if (brand == TvBrand.SAMSUNG) {
-                buildSamsungPattern(pair.first, pair.second)
-            } else {
-                buildNecPattern(pair.first, pair.second)
+            when (brand) {
+                TvBrand.SONY -> manager.transmit(40000, buildSonyPattern(pair.first, pair.second))
+                TvBrand.SAMSUNG ->
+                    manager.transmit(carrierFrequency, buildSamsungPattern(pair.first, pair.second))
+                else -> manager.transmit(carrierFrequency, buildNecPattern(pair.first, pair.second))
             }
-            manager.transmit(carrierFrequency, pattern)
             SendResult.Success
         } catch (e: Exception) {
             SendResult.Exception(e.javaClass.simpleName + ": " + (e.message ?: "sin mensaje"))
@@ -475,5 +484,22 @@ class IrRemoteController(context: Context) {
         pulses.add(unit)
 
         return pulses.toIntArray()
+    }
+
+    /**
+     * Sony SIRC de 12 bits: cabecera 2400/600 us, 7 bits de comando y 5 de
+     * dirección (menos significativo primero), a 40 kHz. El televisor espera
+     * la trama al menos tres veces, una cada 45 ms.
+     */
+    private fun buildSonyPattern(address: Int, command: Int): IntArray {
+        val data = (command and 0x7F) or ((address and 0x1F) shl 7)
+        val frame = mutableListOf(2400, 600)
+        for (i in 0 until 12) {
+            frame.add(if ((data shr i) and 1 == 1) 1200 else 600)
+            frame.add(600)
+        }
+        // El último espacio se alarga hasta completar los 45 ms de la trama.
+        frame[frame.lastIndex] += 45000 - frame.sum()
+        return (frame + frame + frame).toIntArray()
     }
 }

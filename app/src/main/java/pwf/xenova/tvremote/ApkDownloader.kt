@@ -50,6 +50,13 @@ object ApkDownloader {
                 }
             }
 
+            // Una descarga cortada daría un APK corrupto: no se intenta instalar.
+            if (totalSize > 0 && outFile.length() != totalSize.toLong()) {
+                outFile.delete()
+                onState(DownloadState.Failed("Descarga incompleta"))
+                return
+            }
+
             onState(DownloadState.Done(outFile))
         } catch (e: Exception) {
             onState(DownloadState.Failed(e.message ?: "Error de red"))
